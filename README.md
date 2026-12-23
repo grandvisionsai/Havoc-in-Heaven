@@ -6,6 +6,8 @@ A **91.5 s** cinematic of Sun Wukong, the Monkey King, racing through the Heaven
 
 **[Watch / Download the full 1080p video (`havoc_in_heaven.mp4`, 94 MB)](havoc_in_heaven.mp4)**
 
+**[Download the full-quality master (`havoc_in_heaven_master.mp4`, 594 MB)](https://github.com/grandvisionsai/Havoc-in-Heaven/releases/download/v1.0/havoc_in_heaven_master.mp4)**
+
 ---
 
 ## Overview
@@ -122,7 +124,7 @@ python tools/deliver.py check                                                   
 
 | Path | Description |
 |---|---|
-| `havoc_in_heaven.mp4` | Final film, compressed 1080p copy |
+| `havoc_in_heaven.mp4` | Final film, compressed 1080p copy (the full-quality master is under Releases) |
 | `preview.gif` | Highlights |
 | `index.html`, `audio.html` | Live preview of the film and its score |
 | `src/` | Characters, world, choreography, camera and score (`three.js`, Web Audio) |
