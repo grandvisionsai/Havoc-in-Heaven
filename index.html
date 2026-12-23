@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf8"><title>Havoc in Heaven</title>
+<style>html,body{margin:0;background:#000;height:100%;overflow:hidden}canvas{width:100vw;height:100vh;object-fit:contain;display:block}</style>
+<script type="importmap">{"imports":{"three":"/vendor/three.module.js"}}</script>
+<script type="module">
+// index.html                                                              live preview in the page (?t=33 starts there, ?w=960 is faster)
+// index.html?stills=1.0,2.5&sheet=3&w=1280&samples=8                      contact sheet
+// index.html?render=1&from=0&to=2197&fps=24&name=part0.mp4                frames -> ffmpeg
+const post = (p, b) => fetch(p, { method: 'POST', body: b });
+const fmt = (x) => x instanceof Error ? x.stack : typeof x === 'object' ? JSON.stringify(x) : String(x);
+const q = Object.fromEntries(new URLSearchParams(location.search)); const headless = q.stills || q.render;
+if (headless) {
+  for (const k of ['log', 'warn', 'error']) { const f = console[k]; console[k] = (...x) => { f(...x); const m = x.map(fmt).join(' '); if (/X3577|Failed to load/.test(m)) return; post('/log', `[${k}] ` + m.slice(0, 2500)); }; }
+  addEventListener('error', e => post('/done', 'ERR ' + (e.error?.stack || e.message + ' ' + e.filename + ':' + e.lineno)));
+  addEventListener('unhandledrejection', e => post('/done', 'ERR ' + (e.reason?.stack || e.reason)));
+}
+const { Engine } = await import('/src/engine.js'); const { createFilm, DURATION } = await import('/src/v3/film.js');
+const { tauOf } = await import('/src/v3/timeline.js'); const W = +(q.w || 1920), H = +(q.h || Math.round(W * 9 / 16)), fps = +(q.fps || 60);
+const eng = new Engine(W, H); document.body.appendChild(eng.canvas);
+const film = await createFilm(eng, { only: q.acts ? q.acts.split(',').map(Number) : (await import('/src/v3/timeline.js')).actsOf(q.stills ? q.stills.split(q.stills.includes(':') ? ':' : ',').slice(0, q.stills.includes(':') ? 2 : 99).map(Number) : [+(q.from || 0) / fps, +(q.to || DURATION * fps) / fps]) });
+const draw = (t, samples) => eng.render(t, { samples: samples || film.samples(t), shutter: film.shutter(t, q.shfps ? +q.shfps : fps), seaSteps: +(q.sea || film.seaSteps(t)), update: film.update });
+if (q.stills) {
+  const ts = q.stills.includes(':') ? (() => { const [a, b, n] = q.stills.split(':').map(Number); return Array.from({ length: n }, (_, i) => a + (b - a) * i / (n - 1)); })() : q.stills.split(',').map(Number);
+  const cols = +(q.sheet || 0), shots = []; const t0 = performance.now();
+  for (const t of ts) { if (q.warm) for (let k = 8; k > 0; k--) film.update(t - k / 60); eng.frameNo = Math.round(t * fps); draw(t, +(q.samples || 0)); const c = document.createElement('canvas'); c.width = W; c.height = H; c.getContext('2d').drawImage(eng.canvas, 0, 0); if (cols) shots.push([t.toFixed(2), c]); else await post(`/save/${q.name || 'f'}_${t.toFixed(3)}.jpg`, await new Promise(r => c.toBlob(r, 'image/jpeg', .94))); }
+  if (cols) { const rows = Math.ceil(shots.length / cols), sw = Math.round(+(q.sw || 1920) / cols), sh = Math.round(sw * H / W); const c = document.createElement('canvas'); c.width = sw * cols; c.height = sh * rows; const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; shots.forEach(([nm, s], i) => { const X = (i % cols) * sw, Y = Math.floor(i / cols) * sh; x.drawImage(s, X, Y, sw, sh); x.fillStyle = '#fff'; x.font = 'bold 15px sans-serif'; x.fillText(nm + ' / ' + tauOf(+nm).toFixed(2), X + 6, Y + 18); }); await post(`/save/${q.name || 'sheet'}.jpg`, await new Promise(r => c.toBlob(r, 'image/jpeg', .92))); }
+  console.log('stills', ts.length, ((performance.now() - t0) / ts.length).toFixed(0) + ' ms each'); await post('/done', 'ok');
+} else if (q.render) {
+  const a = +(q.from || 0), b = +(q.to || Math.round(DURATION * fps)); await post('/vbegin', JSON.stringify({ w: W, h: H, fps, name: q.name || 'film.mp4', first: a, crf: +(q.crf || 13), preset: q.preset || 'slow' }));
+  if (a > 0 && !q.cold) { const T1 = (a + .5) / fps, T0 = Math.max(0, T1 - 4), n = Math.ceil((T1 - T0) * 60); film.reset && film.reset(); for (let i = 0; i < n; i++) film.update(T0 + (T1 - T0) * i / n); } // run-up: every piece starts with cloth, plumes and springs already moving
+  const inflight = []; for (let f = a; f < b; f++) { eng.frameNo = f; draw((f + .5) / fps, +(q.samples || 0)); inflight.push(post('/frame/' + f, eng.readPixels())); if (inflight.length > 4) await inflight.shift(); if (f % 8 === 0) await new Promise(r => setTimeout(r)); }
+  await Promise.all(inflight); await post('/vend', ''); await post('/done', 'ok');
+} else { let t = +(q.t || 0), last = performance.now(); const loop = (n) => { t = (t + Math.min(.1, (n - last) / 1000)) % DURATION; last = n; draw(t, +(q.samples || 2)); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+</script>

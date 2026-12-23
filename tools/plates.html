@@ -1,0 +1,146 @@
+<!doctype html><meta charset="utf-8"><title>cloud plates</title>
+<script type="module">
+// Path tracer for the cloud world (WebGPU). Driven by tools/plates.py: GET /job -> json, POST /save/<name> raw rgba32f, POST /log, POST /done
+const log = s => fetch('/log', { method: 'POST', body: String(s) });
+const WG = /* wgsl */`
+struct Cam { x: vec4f, y: vec4f, z: vec4f, p: vec4f, l: vec4f };            // axes, position (local), l: tan(fov/2), focus distance, aperture radius, -
+struct U { a: Cam, b: Cam, sun: vec4f, sunE: vec4f, far: vec4f, glow: vec4f, hz: vec4f, E: vec4f, ring: vec4f, k0: vec4f, k1: vec4f, k2: vec4f, k3: vec4f, hole: vec4f, hz2: vec4f, sunP: vec4f, l0p: vec4f, l0c: vec4f, l1p: vec4f, l1c: vec4f, l2p: vec4f, l2c: vec4f, h0: vec4f, h1: vec4f, thr: vec4f, em: vec4f, res: vec4u, tile: vec4u };
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> acc: array<vec4f>;
+@group(0) @binding(2) var tSea: texture_3d<f32>;
+@group(0) @binding(3) var tRing: texture_3d<f32>;
+@group(0) @binding(4) var tBil: texture_3d<f32>;
+@group(0) @binding(5) var tSky: texture_2d<f32>;
+@group(0) @binding(8) var tSkyH: texture_2d<f32>;
+@group(0) @binding(6) var sRep: sampler;
+@group(0) @binding(7) var sCl: sampler;
+var<private> S: vec4u;
+fn rnd() -> f32 { S = S * 1664525u + 1013904223u; S.x += S.y * S.w; S.y += S.z * S.x; S.z += S.x * S.y; S.w += S.y * S.z; S ^= S >> vec4u(16u); S.x += S.y * S.w; S.y += S.z * S.x; S.z += S.x * S.y; S.w += S.y * S.z; return f32(S.x >> 8u) / 16777216.0; }
+const WS = 90.0; const WR = 260.0;
+const R1 = mat3x3f(.36, .48, -.8, -.8, .6, 0., .48, .64, .6);
+fn bil(p: vec3f) -> vec4f { return textureSampleLevel(tBil, sRep, p, 0.); }
+// signed depth below the smooth surface: x sea, y ring (metres, negative outside)
+// h0: centre xy, radius of the open sky, size of the wave wall   h1: mode 0 none 1 parted sea 2 storm throat, emission, -, picture with alpha   thr: ceiling height, radius of the tear, radius of the throat, half thickness
+var<private> wall: f32 = 0.;      // 1 where the detail must travel with the wave
+fn smax(a: f32, b: f32, k: f32) -> f32 { let h = clamp(.5 + .5 * (a - b) / k, 0., 1.); return mix(b, a, h) + k * h * (1. - h); }
+fn zoom(R: f32) -> vec2f { let L = log2(max(R, 150.) / 150.); return vec2f(exp2(-fract(L)), fract(L)); }
+fn wavy(h: vec2f, z: f32, R: f32, k: f32) -> f32 { let zf = zoom(R); let q = vec3f(h, z * 1.0); let a = bil(q * zf.x / k + .13).w; let b = bil(q * zf.x * 2. / k + .13).w; return mix(a, b, zf.y) - .5; }
+fn macro_(p: vec3f) -> vec2f {
+  let hp = p.xy - u.h0.xy; let rr = length(hp); wall = 0.; var pq = p.xy; if (u.h1.x == 1.) { let R0 = max(u.h0.z, 1.); pq = u.h0.xy + hp * max(1. - .62 * R0 * exp(-max(rr - R0, 0.) / (1.1 * R0 + 900.)) / max(rr, 1.), .05); } let q = vec3f(pq + u.E.xy - u.ring.xy, p.z);      // the clouds are pushed outwards by the blast and keep their shape, they are not eaten away
+  var s = -1e5; if (u.k3.w > 0.) { let zz0 = q.z - u.E.z; var zz = zz0; let R = u.h0.z; let w = u.h0.w;
+    if (u.h1.x == 1.) { zz -= .55 * w * exp(-abs(rr - R - 1.1 * w) / (1.3 * w)); }
+    let lowz = select(.004, .13, u.h1.x > 0.); let t = vec3f((q.xy + 3600.) / 7200., (zz + 300. + 5.625) / (133. * 11.25)); let hw = 0.5 / 640.; if (zz > 1185.) { s = -min(200. + (zz - 1185.), 5000.); } else { s = textureSampleLevel(tSea, sRep, vec3f(t.xy + hw, clamp(t.z, lowz, .996)), 0.).x; if (t.z < lowz && u.h1.x > 0.) { s = max(s, 60.) + (lowz - t.z) * 1496.; } }
+    if (u.h1.x == 1.) {          // the sea thrown open: a rolling wave wall runs outwards
+      if (rr < R + 5. * w) { let n1 = wavy(hp, zz0, R + w, 900.); let n2 = wavy(hp + 311., zz0, R + w, 330.); let n3 = wavy(hp + 77., 0., R + w, 4600.) * smoothstep(300., 800., w); let a = .66 * w * (1. + 1.2 * n1 + 1.3 * n3); let c0 = R + .80 * w + w * (.5 * n2 + 1.9 * n3); let zc = .10 * w + w * (.6 * n1 + .9 * n3);
+        let to = a - length(vec2f((rr - c0) * 1.05, zz0 - zc)); s = min(s, (rr - c0 + .1 * w) * .8); s = smax(s, to, .22 * w); wall = smoothstep(R + 3.6 * w, R + 2.2 * w, rr); s *= .85; }
+      s = min(s, zz0 + 420. + 160. * wavy(p.xy, 0., 150., 1500.)); }
+    if (u.h1.x == 2.) {          // the throat of the storm: solid cloud, a winding shaft, a thin ceiling
+      let zc = u.thr.x; let ax = vec2f(sin(p.z / 97. + .6), cos(p.z / 121.)) * 16.; let ro = length(p.xy - ax); let n1 = bil(vec3f(p.xy, p.z) / 1050. + .2).w - .5; let n2 = bil(vec3f(p.yx, p.z) / 430. + .6).w - .5; let rt = u.thr.z * (1. + 1.5 * n1 + .7 * n2) + 18. * smoothstep(-100., 250., p.z);
+      let slab = min(zc + u.thr.w * (1. + 1.4 * n1) - rr * rr * .00016 + 90. * n1 - p.z, 620. - rr); s = smax(s, slab, 40.); let open = max(zc - u.thr.w - p.z, 0.); s = min(s, smax((ro - rt), (p.z - (zc - u.thr.w * (1. + 1.4 * n1)) ), 30.));
+      if (u.h1.z > 0. && p.z > zc - 330.) { let cr = bil(vec3f(p.xy, 40.) / 560. + .37).w * .66 + bil(vec3f(p.yx, 90.) / 260. + .11).w * .34 - .5; s = min(s, (abs(cr) - u.h1.z * smoothstep(330., 60., rr)) * 190. + max(zc - 290. - p.z, 0.)); }
+      if (u.thr.y > 0.) { let tn = length(p.xy) - u.thr.y * (1. + 1.6 * n2 + .8 * n1); s = min(s, max(tn, 100. - p.z) * .8); } s *= .8; }
+  }
+  let c = u.ring.z; let sn = u.ring.w; let h = p.xy - u.k3.xy; let a = vec2f(h.x * c + h.y * sn, -h.x * sn + h.y * c); let f = vec3f(a.x, (p.z - u.k3.z) / u.k2.w, -a.y);
+  let t = (f - vec3f(-16000., -900., -17500.)) / 30. + .5; let n = vec3f(1066., 236., 916.); let ct = clamp(t, vec3f(1.), n - 1.); let o = length((t - ct) * 30.);
+  let r = textureSampleLevel(tRing, sCl, ct / n, 0.).x * min(u.k2.w, 1.) - o; return vec2f(s, r);
+}
+// k0: sea period, amplitude, crisp edge, wispy edge   k1: the same for the ring   k2: sigma sea, sigma ring, wisp threshold, ring height scale
+var<private> lod: i32 = 0;
+fn detail(p: vec3f, per: f32, amp: f32) -> vec3f {
+  let lo = bil(p / (per * 9.7) + .31);
+  if (lod > 0) { let w1 = (lo.wxy - .5) * per * .4; let c1 = bil(R1 * (p + w1) / (per * 3.1) + .11); let a1 = bil((p + w1) / per); let ac = .45 + .9 * smoothstep(.35, .62, lo.w); return vec3f(clamp(((c1.x - .50) * .30 + (c1.y - .47) * .16 * (.5 + c1.x)) * (.6 + .6 * ac) + ((a1.x - .50) * .115 + (a1.y - .47) * .062 * (.45 + a1.x)) * ac, -.26, .26) * per * amp, lo.w, .5); } let w = (vec3f(lo.w, bil(p.yzx / (per * 7.3)).w, bil(p.zxy / (per * 8.1)).w) - .5) * per * .55; let q = p + w;
+  let a = bil(q / per); let b = bil(R1 * q / (per * .147) + .37); let act = .45 + .9 * smoothstep(.35, .62, lo.w);
+  let c = bil(R1 * (p + w * 1.6) / (per * 3.1) + .11);
+  var e = ((c.x - .50) * .30 + (c.y - .47) * .16 * (.5 + c.x)) * (.6 + .6 * act) + ((a.x - .50) * .115 + (a.y - .47) * .062 * (.45 + a.x) + (a.z - .47) * .030 * (.35 + a.y * 1.1)) * act; e += ((b.x - .47) * .0165 + (b.y - .47) * .0085 + (b.z - .47) * .0042) * (.35 + 1.0 * a.y); let er = clamp(.62 * (1. - b.x) + .38 * (1. - b.y) + (b.w - .5) * .5, 0., 1.); return vec3f(clamp(e, -.26, .26) * per * amp, lo.w, er);
+}
+fn sel_() -> f32 { return clamp(u.h0.w / 330., 1., 3.); }
+var<private> gap: f32 = 0.;   // how far the empty space around this point surely reaches
+fn dens(p: vec3f, m: vec2f) -> f32 {
+  var d = 0.; gap = 1e4; let er = u.sunP.z * smoothstep(u.sunP.w, u.sunP.w * .25, distance(p, u.a.p.xyz)); let P = p + vec3f(u.E.xy, 0.);
+  let wl = wall; let big = u.k0.x * u.k0.y * .26 * mix(1., sel_(), wl);
+  if (m.x > -big) { if (m.x > big + u.k0.w) { d = u.k2.x; } else { var g = vec3f(0.);
+    if (wl < .999) { g = detail(P, u.k0.x, u.k0.y); }
+    if (wl > .001) { let zf = zoom(u.h0.z + u.h0.w); let hp = vec3f(p.xy - u.h0.xy, p.z); let pk = u.k0.x * sel_(); let s1 = zf.x; let s2 = zf.x * 2.; let sel = zf.y; let gA = detail(hp * s1, pk, u.k0.y) ; let gB = detail(hp * s2, pk, u.k0.y); let kc = 1. / sqrt((1. - sel) * (1. - sel) + sel * sel); let gw = vec3f(mix(gA.x, gB.x, sel) * kc, mix(gA.yz, gB.yz, sel)); g = mix(g, gw, wl); } gap = min(gap, -m.x - g.x); let soft = smoothstep(u.k2.z, u.k2.z - .12, g.y); let w = mix(u.k0.z, u.k0.w, soft * soft); let x = clamp((m.x + g.x) / w, 0., 1.); d = u.k2.x * clamp((x - er * g.z * (1. - x)) * 1.25, 0., 1.); } }
+  if (m.y > -u.k1.x * u.k1.y * .26) { var r = u.k2.y; if (m.y < u.k1.x * u.k1.y * .26 + u.k1.w) { let g = detail(P, u.k1.x, u.k1.y); gap = min(gap, -m.y - g.x); let soft = smoothstep(u.k2.z, u.k2.z - .12, g.y); let w = mix(u.k1.z, u.k1.w, soft * soft); let x = clamp((m.y + g.x) / w, 0., 1.); r = u.k2.y * clamp((x - er * g.z * (1. - x)) * 1.25, 0., 1.); } d = max(d, r); }
+  if (u.h1.x == 1.) { let bw = smoothstep(350., 800., u.h0.w); d *= smoothstep(-430., -60., p.z + 150. * wavy(p.xy + 900., p.z, 150., 700.) - bw * 620. * (.12 + wavy(p.xy + 300., p.z * .5, 150., 3100.))); }   // torn underside
+  return d;
+}
+fn flight(o: vec3f, d: vec3f, sc: f32, tmax: f32) -> f32 {
+  var sm = max(u.k2.x, u.k2.y); let ms0 = u.k0.x * u.k0.y * .26; let msw = ms0 * sel_(); var ms = ms0; let mr = u.k1.x * u.k1.y * .26; var t = 0.; var ex = false; let ztop = max(u.E.z + 1250. + select(0., 1.9 * u.h0.w, u.h1.x == 1.), u.k3.z + 6300. * u.k2.w);
+  for (var i = 0; i < 2600; i++) {
+    let p = o + d * t; if (t > tmax || (p.z > ztop && d.z >= 0.) || p.z < u.E.z - 1000.) { return -1.; }
+    let m = macro_(p); ms = select(ms0, msw, wall > 0.); let fr = min(-m.x - ms, -m.y - mr);
+    if (fr > 0.) { t += max(fr * .62, 2. + t * .0002); ex = false; continue; }
+    var sk = 0.; if (ex) { let q = dens(p, m); if (rnd() * sm < q) { return t; } if (q == 0. && gap < 9e3) { sk = (gap - 2.) * .34; } }
+    sm = select(u.k2.y, max(u.k2.x, u.k2.y), m.x > -ms - 25.); if (lod == 0 && u.h1.x == 1.) { sm /= 1. + max(t - 4000., 0.) / 7000.; }
+    t += max(sk, -log(max(1. - rnd(), 1e-7)) / (sm * sc)); ex = true;
+  }
+  return t;
+}
+fn hg(c: f32, g: f32) -> f32 { let q = max(1. + g * g - 2. * g * c, 1e-4); return (1. - g * g) / (12.566371 * q * sqrt(q)); }
+fn frameOf(n: vec3f) -> mat3x3f { let s = select(-1., 1., n.z >= 0.); let a = -1. / (s + n.z); let b = n.x * n.y * a; return mat3x3f(vec3f(1. + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n); }
+fn shg(d: vec3f, g: f32) -> vec3f { let r = rnd(); var c = 1. - 2. * r; if (abs(g) > .01) { let q = (1. - g * g) / (1. - g + 2. * g * r); c = (1. + g * g - q * q) / (2. * g); } let s = sqrt(max(0., 1. - c * c)); let f = 6.2831853 * rnd(); return frameOf(d) * vec3f(s * cos(f), s * sin(f), c); }
+fn sky(d: vec3f) -> vec3f { let uv = vec2f(atan2(d.x, d.y) / 6.2831853 + .5, .5 - asin(clamp(d.z, -1., 1.)) / 3.1415927); return textureSampleLevel(tSky, sRep, uv, 0.).xyz; }
+var<private> sHead: array<f32, 57> = array<f32, 57>(25.0, 26.4, 26.1, 25.6, 23.5, 29.3, 30.4, 30.9, 30.8, 29.0, 23.0, 21.7, 19.8, 18.7, 17.6, 16.7, 16.0, 15.6, 15.2, 15.0, 15.0, 15.0, 15.4, 15.7, 16.2, 16.9, 17.7, 18.7, 20.2, 22.0, 25.2, 26.7, 28.1, 30.5, 28.3, 27.2, 24.8, 26.6, 30.3, 30.8, 32.4, 34.4, 35.3, 35.9, 35.9, 36.1, 35.5, 34.3, 32.5, 34.0, 27.2, 22.0, 14.8, 10.2, 12.7, 12.5, 0.0);
+var<private> sRing: array<f32, 23> = array<f32, 23>(21.2, 23.3, 27.2, 27.2, 27.0, 25.3, 22.4, 23.4, 23.8, 24.2, 24.4, 24.5, 24.5, 24.3, 24.0, 23.5, 22.6, 23.8, 26.1, 27.2, 27.2, 25.6, 22.7);
+fn staffR(z_: f32) -> f32 { let sc = select(u.thr.x, 1., u.thr.x <= 0.); let z = select((z_ - u.thr.y) / sc + 1681., z_, u.thr.x <= 0. || sc > .999); if (z > 1900.) { return 0.; } if (z >= 1676.) { let x = (z - 1676.) / 4.; let i = i32(x); return sc * mix(sHead[min(i, 56)], sHead[min(i + 1, 56)], fract(x)); } let w = z - 1521. + 423.33 * 40.; let y = w - 423.33 * floor(w / 423.33); if (y < 92. && sc > .999) { let x = y / 4.; let i = i32(x); return mix(sRing[min(i, 22)], sRing[min(i + 1, 22)], fract(x)); } return 18.8 * sc; }
+fn hazeC(d: vec3f) -> vec3f { let c = max(dot(d, u.sun.xyz), 0.); var h = mix(u.far.xyz, u.glow.xyz, clamp(.45 * pow(c, 5.) + .75 * pow(c, 40.), 0., 1.)); if (u.h1.x == 1.) { h = mix(h, sky(normalize(vec3f(d.xy, .02))), .85 * smoothstep(-.12, -.004, d.z)); } return h; }
+fn view(d: vec3f) -> vec3f {   // what the lens sees behind the clouds: sky with cirrus, the sun and its glow in the haze
+  let uv = vec2f(atan2(d.x, d.y) / 6.2831853 + .5, .5 - asin(clamp(d.z, -1., 1.)) / 3.1415927); var c = textureSampleLevel(tSkyH, sRep, uv, 0.).xyz; let a = degrees(acos(clamp(dot(d, u.sun.xyz), -1., 1.))); let q = u.hz2.xyz;
+  c += q * (u.hz2.w * (.55 * exp(-a / 1.1) + .16 * exp(-a / 4.5) + .035 * exp(-a / 15.))); let r = a / u.sunP.x; if (r < 1.) { c += q * u.sunP.y * mix(.45, 1., sqrt(1. - r * r)) * smoothstep(1., .93, r); } return c;
+}
+const G = array<f32, 6>(.82, .66, .45, .25, .10, 0.);
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let px = id.xy + u.tile.xy; if (px.x >= u.res.x || px.y >= u.res.y) { return; } let ix = px.y * u.res.x + px.x; var C = vec4f(0.);
+  for (var s = 0u; s < u.tile.w; s++) {
+    let sn = u.tile.z + s; S = vec4u(px.x, px.y, sn, u.res.z * 7919u + 13u); _ = rnd(); _ = rnd(); let tm = rnd(); let rr = vec2f(rnd(), rnd());
+    let X = mix(u.a.x.xyz, u.b.x.xyz, tm); let Y = mix(u.a.y.xyz, u.b.y.xyz, tm); let Z = mix(u.a.z.xyz, u.b.z.xyz, tm); let P = mix(u.a.p.xyz, u.b.p.xyz, tm); let l = mix(u.a.l, u.b.l, tm);
+    let ndc = (vec2f(px) + .5 + (rr - .5) * 1.3) / vec2f(u.res.xy) * 2. - 1.; let asp = f32(u.res.x) / f32(u.res.y); var o = P; var d = X * ndc.x * l.x * asp - Y * ndc.y * l.x - Z;
+    if (l.z > 0.) { let f = P + d * l.y; let a = 6.2831853 * rnd(); let r = l.z * sqrt(rnd()); o = P + X * r * cos(a) + Y * r * sin(a); d = f - o; } d = normalize(d);
+    if (u.a.l.w > 0.) { let az = mix(u.b.x.w, u.b.y.w, ndc.x * .5 + .5); let el = mix(u.b.z.w, u.b.p.w, ndc.y * .5 + .5); o = u.a.p.xyz; d = vec3f(sin(az) * cos(el), cos(az) * cos(el), sin(el)); }   // panorama
+    lod = 0; var t = flight(o, d, 1., u.hz.w); if (t < 0.) { if (u.h1.w == 0.) { C += vec4f(view(d), 0.); } else if (d.z < 0. && (o.z - 250.) > -d.z * u.hz.z * .85) { C += vec4f(hazeC(d), 1.) * smoothstep(-.0005, -.012, d.z); } continue; }
+    if (u.h1.x == 1. && u.a.l.w == 0.) { let ox = o.xy - u.h0.xy; let qa = dot(d.xy, d.xy); let qb = dot(ox, d.xy); let qd = qb * qb - qa * (dot(ox, ox) - 1369.); if (qd > 0. && qa > 1e-9) { let ta = max((-qb - sqrt(qd)) / qa, 0.); let tb = (-qb + sqrt(qd)) / qa; var hit = false; if (tb > 0. && ta < t) { for (var k = 0; k < 25; k++) { let q = o + d * mix(ta, tb, f32(k) / 24.); if (length(q.xy - u.h0.xy) < staffR(q.z)) { hit = true; break; } } } if (hit) { continue; } } }   // the staff stands in front, with its true outline
+    let D = t; let d0 = d; var L = vec3f(0.); var p = o + d * t; var th = 1.;
+    for (var n = 0; n < 90; n++) {
+      lod = select(0, 1, n > 1); let gi = G[min(n, 5)]; let sc = (1. - .82) / (1. - gi);
+      let sj = normalize(u.sun.xyz + (vec3f(rnd(), rnd(), rnd()) - .5) * .02); let cs = dot(d, sj); var ph = hg(cs, gi); if (n < 2) { ph = ph * .9 + .1 * hg(cs, -.25); }
+      let pn = select(select(1., .5, n > 1), .3, n > 5); if (rnd() < pn && flight(p, sj, sc, 30000.) < 0.) { ph /= pn; L += u.sunE.xyz * th * min(ph, select(.6, 3.5, n == 0)); }
+      if (u.l0c.w > 0. && n < 14) { let nl = u.l0c.w; let j = i32(min(rnd() * nl, nl - .01)); let lp = select(select(u.l2p, u.l1p, j == 1), u.l0p, j == 0); let lc = select(select(u.l2c.xyz, u.l1c.xyz, j == 1), u.l0c.xyz, j == 0); let v = lp.xyz + (vec3f(rnd(), rnd(), rnd()) - .5) * 1.4 * lp.w - p; let dd = length(v); let w = v / dd;
+        if (flight(p, w, sc, dd - .6 * lp.w) < 0.) { L += lc * th * nl * min(hg(dot(d, w), min(gi, .5)), .6) / (dd * dd + lp.w * lp.w); } }
+      if (u.h1.y > 0. && u.h1.x == 2.) { L += u.em.xyz * th * u.h1.y * exp(clamp((p.z - u.thr.x) / 48., -8., .5)); }
+      if (u.h1.y > 0. && u.h1.x == 1.) { let hr = length(p.xy - u.h0.xy) - u.h0.z; L += u.em.xyz * th * u.h1.y * exp(-max(hr, 0.) / (.45 * u.h0.w)) * smoothstep(.9 * u.h0.w, -.6 * u.h0.w, p.z - u.E.z); }
+      if (u.h1.z > 0. && u.h1.x == 1.) { let hq = p.xy - u.h0.xy; let w_ = u.h0.w; let z_ = p.z - u.E.z; let Rw = u.h0.z + w_; let a1 = wavy(hq, z_, Rw, 900.); let a2 = wavy(hq + 311., z_, Rw, 330.); let a3 = wavy(hq + 77., 0., Rw, 4600.) * smoothstep(300., 800., w_); let inn = u.h0.z + .80 * w_ + w_ * (.5 * a2 + 1.9 * a3) - .66 * w_ * (1. + 1.2 * a1 + 1.3 * a3); let zc_ = w_ * (.10 + .6 * a1 + .9 * a3); let fl = clamp(.55 + 1.7 * wavy(hq + 55., z_, Rw, 520.), 0., 1.);
+        L += mix(vec3f(1., .36, .055), vec3f(1., .62, .20), fl) * th * u.h1.z * exp(-max(length(hq) - inn, 0.) / (.055 * w_)) * exp(-pow((z_ - zc_ + .15 * w_) / (.30 * w_), 2.)) * (.05 + 2.6 * fl * fl * fl); }      // the shock: a thin molten line along the torn edge, in strands
+      if (n < 2 && rnd() < .1) { d = shg(d, -.25); } else { d = shg(d, gi); }
+      th *= u.sun.w; let gn = G[min(n + 1, 5)]; t = flight(p, d, (1. - .82) / (1. - gn), 30000.); if (t < 0.) { L += sky(d) * u.sunE.w * th; break; }
+      p += d * t; if (n > 9) { if (rnd() > .90) { break; } th /= .90; }
+    }
+    L = min(L, vec3f(14.)); let f = pow(smoothstep(u.far.w, u.glow.w, D), u.hz.x) * u.hz.y; let hc = hazeC(d0); let al = select(1. - smoothstep(u.hz.z, u.hz.w, D), 1., u.h1.x == 1. && u.h1.w > 0.); C += vec4f(mix(L, hc, f) * al + select(view(d0) * (1. - al), vec3f(0.), u.h1.w > 0.), al);
+  }
+  acc[ix] += C;
+}`;
+
+const BW = /* wgsl */`
+@group(0) @binding(0) var o: texture_storage_3d<rgba16float, write>;
+fn h(p: vec3i, s: i32) -> f32 { var n = u32(p.x * 73856093) ^ u32(p.y * 19349663) ^ u32(p.z * 83492791) ^ (u32(s) * 2654435761u); n = (n ^ (n >> 13u)) * 1274126177u; n = (n ^ (n >> 16u)) * 2246822519u; return f32((n ^ (n >> 15u)) & 0xffffu) / 65535.; }
+fn md(p: vec3i, n: i32) -> vec3i { return ((p % n) + n) % n; }
+fn heads(q: vec3f, n: i32, s: i32, lo: f32) -> f32 { let p = q * f32(n); let c = vec3i(floor(p)); var m = 0.; for (var x = -1; x < 2; x++) { for (var y = -1; y < 2; y++) { for (var z = -1; z < 2; z++) { let i = c + vec3i(x, y, z); let j = md(i, n); let e = vec3f(i) + vec3f(h(j, s), h(j, s + 1), h(j, s + 2)) - p; let w = lo + (1. - lo) * h(j, s + 3); let r = 1.0 * (.72 + .28 * w); m = max(m, sqrt(max(1. - dot(e, e) / (r * r), 0.)) * w); } } } return m; }
+fn vn(q: vec3f, n: i32, s: i32) -> f32 { let p = q * f32(n); let c = vec3i(floor(p)); let f = p - floor(p); let u = f * f * f * (f * (f * 6. - 15.) + 10.); var r = 0.; for (var k = 0; k < 8; k++) { let o_ = vec3i(k & 1, (k >> 1) & 1, k >> 2); let w = mix(1. - u, u, vec3f(o_)); r += h(md(c + o_, n), s) * w.x * w.y * w.z; } return r; }
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) { let q = (vec3f(id) + .5) / 256.; var f = 0.; var a = .5; var n = 4; for (var i = 0; i < 5; i++) { f += a * vn(q, n, 50 + i); a *= .52; n *= 2; } textureStore(o, id, vec4f(heads(q, 5, 3, .5), heads(q, 12, 11, .45), heads(q, 27, 23, .45), clamp((f / .97 - .5) * 1.7 + .5, 0., 1.))); }`;
+(async () => { try {
+  const J = await (await fetch('/job')).json(), ad = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }); if (!ad) throw Error('no adapter');
+  const L = ad.limits, dev = await ad.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: L.maxStorageBufferBindingSize, maxBufferSize: L.maxBufferSize } }); dev.addEventListener('uncapturederror', e => log('GPU ' + e.error.message)); dev.lost.then(i => log('LOST ' + i.message)); await log('gpu ' + (ad.info?.description || ad.info?.vendor));
+  const TB = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST, V = async (f, n) => { const b = await (await fetch('/' + f)).arrayBuffer(), t = dev.createTexture({ size: n, dimension: '3d', format: 'r16float', usage: TB }), s = n[0] * n[1] * 2; let rb = n[0] * 2; for (let z = 0; z < n[2]; z += 16) { const k = Math.min(16, n[2] - z); dev.queue.writeTexture({ texture: t, origin: [0, 0, z] }, b, { offset: z * s, bytesPerRow: rb, rowsPerImage: n[1] }, [n[0], n[1], k]); await dev.queue.onSubmittedWorkDone(); } return t; };
+  const tSea = await V('out/bl/pl_sea.bin', [640, 640, 133]), tRing = await V('out/bl/pl_ring.bin', [1066, 236, 916]);
+  const tB = dev.createTexture({ size: [256, 256, 256], dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING }); { const p = dev.createComputePipeline({ layout: 'auto', compute: { module: dev.createShaderModule({ code: BW }), entryPoint: 'main' } }), e = dev.createCommandEncoder(), c = e.beginComputePass(); c.setPipeline(p); c.setBindGroup(0, dev.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ binding: 0, resource: tB.createView() }] })); c.dispatchWorkgroups(64, 64, 64); c.end(); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone(); }
+  const mod = dev.createShaderModule({ code: WG }), ci = await mod.getCompilationInfo(); for (const m of ci.messages) await log(m.type + ' ' + m.lineNum + ':' + m.linePos + ' ' + m.message); const pipe = await dev.createComputePipelineAsync({ layout: 'auto', compute: { module: mod, entryPoint: 'main' } });
+  const W = J.w, H = J.h, N = W * H * 16, acc = dev.createBuffer({ size: N, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }), rb = dev.createBuffer({ size: N, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }), ub = dev.createBuffer({ size: 576, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), rep = dev.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' }), cl = dev.createSampler({ magFilter: 'linear', minFilter: 'linear' }); let skyN = '', bg = null, chunk = J.chunk || 2;
+  for (const F of J.frames) {
+    if (F.sky !== skyN) { const b = await (await fetch('/out/bl/pl_sky_' + F.sky + '.bin')).arrayBuffer(), t = dev.createTexture({ size: [1024, 512], format: 'rgba16float', usage: TB }); dev.queue.writeTexture({ texture: t }, b, { bytesPerRow: 8192 }, [1024, 512]); skyN = F.sky; const HN = F.sky === 'd1' ? 'd0' : F.sky, hb = await (await fetch('/out/bl/pl_skyh_' + HN + '.bin')).arrayBuffer(), th = dev.createTexture({ size: [8192, 4096], format: 'rgba16float', usage: TB }); dev.queue.writeTexture({ texture: th }, hb, { bytesPerRow: 65536 }, [8192, 4096]); await dev.queue.onSubmittedWorkDone(); bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ub } }, { binding: 1, resource: { buffer: acc } }, ...[tSea, tRing, tB, t].map((x, i) => ({ binding: 2 + i, resource: x.createView() })), { binding: 6, resource: rep }, { binding: 7, resource: cl }, { binding: 8, resource: th.createView() }] }); }
+    await fetch('/lock'); const t0 = performance.now(), u = new ArrayBuffer(576); new Float32Array(u, 0, 136).set(F.u); const I = new Uint32Array(u, 544, 8); I.set([W, H, F.seed, 0]); { const e = dev.createCommandEncoder(); e.clearBuffer(acc); dev.queue.submit([e.finish()]); }
+    const TW = 480, TH = 272; for (let s = 0; s < J.spp;) { const k = Math.min(chunk, J.spp - s), t1 = performance.now(); let m = 0; for (let y = 0; y < H; y += TH) for (let x = 0; x < W; x += TW) { I.set([x, y, s, k], 4); dev.queue.writeBuffer(ub, 0, u); const e = dev.createCommandEncoder(), c = e.beginComputePass(); c.setPipeline(pipe); c.setBindGroup(0, bg); c.dispatchWorkgroups(TW / 8, TH / 8); c.end(); const q = performance.now(); dev.queue.submit([e.finish()]); await dev.queue.onSubmittedWorkDone(); m = Math.max(m, performance.now() - q); } s += k; if (m > 700 && chunk > 1) chunk = Math.max(1, chunk >> 1); else if (m < 200) chunk = Math.min(32, chunk * 2); }
+    { const e = dev.createCommandEncoder(); e.copyBufferToBuffer(acc, 0, rb, 0, N); dev.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ); await fetch('/free'); await fetch('/save/' + F.name, { method: 'POST', body: rb.getMappedRange().slice(0) }); rb.unmap(); } await log(F.name + ' ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s, chunk ' + chunk);
+  }
+  await fetch('/done', { method: 'POST', body: 'ok' });
+} catch (e) { await fetch('/done', { method: 'POST', body: 'ERR ' + (e.stack || e) }); } })();
+</script>

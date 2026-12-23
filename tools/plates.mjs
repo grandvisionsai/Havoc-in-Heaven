@@ -1,0 +1,6 @@
+// runs the page tools/plates.html without a browser (Linux servers): node tools/plates.mjs http://127.0.0.1:PORT   needs the npm package webgpu (npm install webgpu)
+import fs from 'fs'; import path from 'path'; import { fileURLToPath } from 'url'; import { createRequire } from 'module';
+const { create, globals } = await import(createRequire(process.cwd() + '/x.js').resolve('webgpu')); Object.assign(globalThis, globals); const base = process.argv[2], real = globalThis.fetch;
+setInterval(() => {}, 1000); const html = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'plates.html'), 'utf8'), code = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
+const fetch2 = async (u, o) => { const r = await real(base + u, o); if (String(u).startsWith('/done')) setTimeout(() => process.exit(0), 300); return r; }; process.on('unhandledRejection', e => { fetch2('/done', { method: 'POST', body: 'ERR ' + (e?.stack || e) }); });
+new Function('navigator', 'fetch', 'document', 'window', code)({ gpu: create([]) }, fetch2, { body: {}, title: '' }, globalThis);

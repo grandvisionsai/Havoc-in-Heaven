@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf8"><title>score</title><button id="b">play</button>
+<script type="module">
+// python tools/run.py "audio.html"               --out out/audio   → score.wav (24-bit, mastered)
+// python tools/run.py "audio.html?stems=1"       --out out/audio   → + stem_<name>.wav (32-bit float, pre-master)
+// python tools/run.py "audio.html?test=insts"    --out out/audio   → instrument test tones
+// open audio.html?play=1 in a browser to listen live
+const post = (p, b) => fetch(p, { method: 'POST', body: b });
+const q = Object.fromEntries(new URLSearchParams(location.search));
+addEventListener('error', e => post('/done', 'ERR ' + (e.error?.stack || e.message))); addEventListener('unhandledrejection', e => post('/done', 'ERR ' + (e.reason?.stack || e.reason)));
+const { renderScore, scheduleScore, STEMS } = await import('/src/audio/score.js');
+export function wav(ch, bits = 24, sr = 48000) { const n = ch[0].length, c = ch.length, B = bits / 8, d = new DataView(new ArrayBuffer(44 + n * c * B)), s = (o, t) => [...t].forEach((x, i) => d.setUint8(o + i, x.charCodeAt(0))); s(0, 'RIFF'); d.setUint32(4, 36 + n * c * B, true); s(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, bits === 32 ? 3 : 1, true); d.setUint16(22, c, true); d.setUint32(24, sr, true); d.setUint32(28, sr * c * B, true); d.setUint16(32, c * B, true); d.setUint16(34, bits, true); s(36, 'data'); d.setUint32(40, n * c * B, true); let o = 44; for (let i = 0; i < n; i++) for (let k = 0; k < c; k++) { const v = ch[k][i]; if (bits === 32) { d.setFloat32(o, v, true); o += 4; } else { const x = Math.max(-8388608, Math.min(8388607, Math.round(v * 8388607))); d.setUint8(o, x & 255); d.setUint8(o + 1, (x >> 8) & 255); d.setUint8(o + 2, (x >> 16) & 255); o += 3; } } return d.buffer; }
+const chs = (b) => [b.getChannelData(0), b.getChannelData(1)];
+if (q.play) { document.getElementById('b').onclick = async () => { const c = new AudioContext({ sampleRate: 48000 }); await scheduleScore(c, c.destination); }; }
+else if (q.test) { const t = await import('/src/audio/tests.js'); for (const [n, ch] of Object.entries(t[q.test]())) await post(`/save/t_${n}.wav`, wav(ch, 32)); await post('/done', 'ok'); }
+else { const t = performance.now(); let stats; const b = await renderScore({ onstats: (s) => stats = s }); await post('/log', `render ${((performance.now() - t) / 1000).toFixed(1)} s  ${JSON.stringify(stats)} ${JSON.stringify(renderScore.timing)}`); await post('/save/score.wav', wav(chs(b), 24)); if (q.stems) for (const s of (q.stems === '1' ? STEMS : q.stems.split(','))) await post(`/save/stem_${s}.wav`, wav(chs(await renderScore({ solo: s })), 32)); const m = await import('/src/audio/score.js'); await post('/log', 'beats per minute ' + m.BLOCKS.filter(b => !b.film).map(b => b.a + ':' + (60 / b.beat).toFixed(0)).join(' ') + ' | length ' + m.DURATION.toFixed(2)); await post('/done', 'ok'); }
+</script>
