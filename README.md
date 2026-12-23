@@ -50,7 +50,17 @@ Work was split between about 210 parallel sub-agents over the project (modelling
 | Cloud GPU rendering (Modal) | | $28.05 |
 | **Total build cost** | | **$1,421.98** |
 
-Claude costs are token counts from the session logs (sub-agents included) at API list prices: $4 input and $20 output per million tokens, $5 / $8 for 5-minute / 1-hour cache writes, $0.20 for cache reads. It is the pay-as-you-go equivalent; the rows are rounded, the totals are not. The total covers every cut, not only the final one. Not included: 733 credits of rented GPUs (Higgsfield), Google Colab units and the electricity for the local card.
+Claude costs are token counts from the session logs (sub-agents included) at API list prices: $4 input and $20 output per million tokens, $5 / $8 for 5-minute / 1-hour cache writes, $0.20 for cache reads. It is the pay-as-you-go equivalent; the rows are rounded, the totals are not. The total covers every cut, not only the final one. Not included: the rented GPUs on Higgsfield (below), Google Colab units and the electricity for the local card.
+
+**Rendering on Higgsfield:** about **8 h 25 min** of GPU time for **733 credits**.
+
+| Higgsfield GPU | Rentals | GPU time | Credits |
+|---|---:|---:|---:|
+| L40S | 4 | 3 h 23 min | 240 |
+| RTX PRO 6000 | 3 | 5 h 1 min | 492 |
+| **Total** | **7** | **8 h 25 min** | **733** |
+
+GPU time is the rented time of all cards added up, setup and file transfers included. Rows are rounded.
 
 ---
 
